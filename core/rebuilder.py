@@ -10,10 +10,16 @@ import pefile
 from .emulator import trace_unpack
 from .iat_resolver import analyze_iat
 from .native_unpacker import trace_unpack_native
-from .pe_utils import GPR_LIST, align_up, inspect_pe64, normalize_dll_name, sha256_bytes
+from .pe32 import extract_sections
+from .pe_utils import GPR_LIST, align_up, inspect_pe, normalize_dll_name, sha256_bytes
 
 
-def build_idata_blob(idata_rva: int, apis_sorted: list[str], *, loader_descriptors=b"", first_thunk=None):
+def build_idata_blob(idata_rva: int, apis_sorted: list[str], *, loader_descriptors=b"",
+                     first_thunk=None, pointer_size: int = 8):
+    if pointer_size not in (4, 8):
+        raise ValueError("PE import pointers must be 4 or 8 bytes")
+    thunk = struct.Struct("<I" if pointer_size == 4 else "<Q")
+    ordinal_flag = 1 << (pointer_size * 8 - 1)
     by_dll: dict[str, list[str]] = {}
     for sym in apis_sorted:
         dll, fn = sym.split("!", 1)
@@ -21,7 +27,7 @@ def build_idata_blob(idata_rva: int, apis_sorted: list[str], *, loader_descripto
 
     dlls = list(by_dll.keys())
     total_slots = sum(len(by_dll[d]) + 1 for d in dlls)
-    iat_size = total_slots * 8
+    iat_size = total_slots * pointer_size
     desc_size = len(loader_descriptors) + (len(dlls) + 1) * 20
     ilt_size = iat_size
 
@@ -40,7 +46,7 @@ def build_idata_blob(idata_rva: int, apis_sorted: list[str], *, loader_descripto
         for fn in by_dll[d]:
             key = f"{d}!{fn}"
             if fn.startswith("ord_"):
-                hint_rvas[key] = 0x8000000000000000 | int(fn.split("_", 1)[1])
+                hint_rvas[key] = ordinal_flag | int(fn.split("_", 1)[1])
             else:
                 hint_rvas[key] = idata_rva + str_off + len(str_buf)
                 str_buf.extend(struct.pack("<H", 0))
@@ -58,17 +64,17 @@ def build_idata_blob(idata_rva: int, apis_sorted: list[str], *, loader_descripto
     api_to_iat_rva = {}
     cur_slot = 0
     for idx, d in enumerate(dlls):
-        d_iat_off = iat_off + cur_slot * 8
-        d_ilt_off = ilt_off + cur_slot * 8
+        d_iat_off = iat_off + cur_slot * pointer_size
+        d_ilt_off = ilt_off + cur_slot * pointer_size
         struct.pack_into("<IIIII", blob, desc_off + len(loader_descriptors) + idx * 20,
                          idata_rva + d_ilt_off, 0, 0, dll_name_rvas[d], iat_rva + d_iat_off)
         for k, fn in enumerate(by_dll[d]):
             norm_sym = f"{d}!{fn}"
             thunk_val = hint_rvas[norm_sym]
             if first_thunk is None:
-                struct.pack_into("<Q", blob, d_iat_off + k * 8, thunk_val)
-            struct.pack_into("<Q", blob, d_ilt_off + k * 8, thunk_val)
-            slot_rva = iat_rva + d_iat_off + k * 8
+                thunk.pack_into(blob, d_iat_off + k * pointer_size, thunk_val)
+            thunk.pack_into(blob, d_ilt_off + k * pointer_size, thunk_val)
+            slot_rva = iat_rva + d_iat_off + k * pointer_size
             api_to_iat_rva[norm_sym] = slot_rva
             api_to_iat_rva[norm_sym.lower()] = slot_rva
         cur_slot += len(by_dll[d]) + 1
@@ -322,7 +328,6 @@ def _restore_import_mirror(pe, dump, patch_iat):
 
 def _retain_startup(pe, original_len, dump, summary, patch_iat, symbols, layout):
     """Materialize previously empty sections without inventing a standalone OEP."""
-    opt = pe.OPTIONAL_HEADER
     for ref in (summary.get("heap_ctx") or {}).get("image_refs", []):
         off = ref["image_rva"]
         if 0 <= off <= len(dump) - 8 and struct.unpack_from("<Q", dump, off)[0] == ref["target_va"]:
@@ -330,13 +335,25 @@ def _retain_startup(pe, original_len, dump, summary, patch_iat, symbols, layout)
             struct.pack_into("<Q", dump, off, 0)
     restored, idata = _restore_startup_imports(pe, dump, symbols, layout) if patch_iat and symbols else ({}, b"")
     mirrored = 0 if restored else _restore_import_mirror(pe, dump, patch_iat)
+    sections = {}
+    for s in pe.sections:
+        if not s.SizeOfRawData and s.Misc_VirtualSize:
+            data = dump[s.VirtualAddress:s.VirtualAddress + s.Misc_VirtualSize]
+            if any(data):
+                sections[s.VirtualAddress] = data
+    image, materialized = _materialize_sections(pe, original_len, sections)
+    if idata:
+        _append_import_section(pe, image, idata)
+    return image, materialized, mirrored, restored
+
+
+def _materialize_sections(pe, original_len, sections):
+    opt = pe.OPTIONAL_HEADER
     extra = bytearray()
     materialized = []
     for s in pe.sections:
-        if s.SizeOfRawData or not s.Misc_VirtualSize:
-            continue
-        data = dump[s.VirtualAddress:s.VirtualAddress + s.Misc_VirtualSize]
-        if not any(data):
+        data = sections.get(s.VirtualAddress)
+        if s.SizeOfRawData or data is None:
             continue
         raw_ptr = align_up(original_len + len(extra), opt.FileAlignment)
         extra.extend(bytes(raw_ptr - original_len - len(extra)))
@@ -351,10 +368,36 @@ def _retain_startup(pe, original_len, dump, summary, patch_iat, symbols, layout)
     opt.SizeOfCode = sum(s.SizeOfRawData for s in pe.sections if s.IMAGE_SCN_CNT_CODE)
     opt.SizeOfInitializedData = sum(s.SizeOfRawData for s in pe.sections
                                     if s.IMAGE_SCN_CNT_INITIALIZED_DATA and not s.IMAGE_SCN_CNT_CODE)
-    image = bytearray(pe.write()) + extra
-    if idata:
-        _append_import_section(pe, image, idata)
-    return image, materialized, mirrored, restored
+    return bytearray(pe.write()) + extra, materialized
+
+
+def _unpack_pe32(in_pe, out_exe, recon, workdir, quiet):
+    raw = in_pe.read_bytes()
+    with pefile.PE(data=raw, fast_load=True) as pe:
+        sections, streams, empty = extract_sections(raw, pe)
+        image, restored = _materialize_sections(pe, len(raw), sections)
+    for start, end in streams:
+        image[start:end] = empty.ljust(end - start, b"\0")
+    # Reopen by RVA before publishing. The input and its relocation directory
+    # remain intact, and the original virtualized startup still performs fixups.
+    with pefile.PE(data=bytes(image), fast_load=True) as check:
+        for rva, data in sections.items():
+            if check.get_data(rva, len(data)) != data:
+                raise ValueError(f"PE32 section verification failed at {rva:#x}")
+    rb = _save_rebuild(image, out_exe, {
+        "mode": "retained_startup", "arch": "x86", "engine": "static",
+        "oep_rva": None, "pack_removed": True, "materialized_sections": restored,
+        "compressed_bytes_removed": sum(end - start for start, end in streams),
+        "uncompressed_bytes": sum(map(len, sections.values())), "patched_iat_sites": 0,
+    })
+    if workdir is not None:
+        (workdir / "rebuild.json").write_text(json.dumps(rb, indent=2), encoding="utf-8")
+    if not quiet:
+        print(f"[+] PE32 static: removed {len(streams)} packed streams, "
+              f"restored {rb['uncompressed_bytes']} bytes")
+        print(f"[+] retained_startup entry={rb['entry_rva']} imports=unchanged "
+              f"checksum_valid={rb['checksum_valid']} -> {out_exe}")
+    return {"status": rb["mode"], "recon": recon, "trace": None, "iat": None, "rebuild": rb}
 
 
 def rebuild_unpacked_pe(
@@ -766,7 +809,11 @@ def run_unpack(
     if in_pe == out_exe:
         raise RuntimeError("output path must differ from input path")
 
-    recon = inspect_pe64(in_pe)
+    recon = inspect_pe(in_pe)
+    if engine == "static" and recon["arch"] != "x86":
+        raise ValueError("the static Pack engine requires PE32 (x86)")
+    if recon["arch"] == "x86" and engine not in ("auto", "static"):
+        raise ValueError("PE32 (x86) requires --engine auto or --engine static")
     if not quiet:
         secs = " ".join(f"{s['name']}@0x{s['va']:x}(H={s['entropy']:.2f})" for s in recon["sections"])
         print(f"[+] target  base=0x{recon['image_base']:x} ep=0x{recon['ep_rva']:x}({recon['ep_sec']}) size={recon['size']} {secs}")
@@ -776,6 +823,8 @@ def run_unpack(
     wd.mkdir(parents=True, exist_ok=True)
 
     try:
+        if recon["arch"] == "x86":
+            return _unpack_pe32(in_pe, out_exe, recon, wd if keep_workdir else None, quiet)
         dump_bytes, summary = None, None
         use_native = (engine in ("auto", "native")) and (sys.platform == "win32")
         if use_native:

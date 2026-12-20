@@ -217,13 +217,27 @@ def load_system_dll(name: str, base_addr: int, uc: unicorn.Uc, dll_path_override
     return base_addr, sz, exports, dict(ssn_map), rev_exports, fwd_exports
 
 
-def inspect_pe64(target_path: Path) -> dict:
+def inspect_pe(target_path: Path, *, require_x64: bool = False) -> dict:
     raw = target_path.read_bytes()
-    pe = pefile.PE(data=raw, fast_load=True)
+    with pefile.PE(data=raw, fast_load=True) as pe:
+        return _describe_pe(pe, target_path, raw, require_x64)
+
+
+def inspect_pe64(target_path: Path) -> dict:
+    """Keep PE32 files out of the x64 execution engines."""
+    return inspect_pe(target_path, require_x64=True)
+
+
+def _describe_pe(pe, target_path, raw, require_x64):
     mach = pe.FILE_HEADER.Machine
     magic = pe.OPTIONAL_HEADER.Magic
-    if mach != 0x8664 or magic != 0x20B:
-        pe.close()
+    if (mach, magic) == (0x14C, 0x10B):
+        if require_x64:
+            raise ValueError("this execution engine requires PE32+ (x64)")
+        arch, pointer_size = "x86", 4
+    elif (mach, magic) == (0x8664, 0x20B):
+        arch, pointer_size = "x64", 8
+    else:
         raise ValueError(f"unsupported PE format (machine=0x{mach:x}, magic=0x{magic:x})")
 
     ep_rva = pe.OPTIONAL_HEADER.AddressOfEntryPoint
@@ -254,8 +268,10 @@ def inspect_pe64(target_path: Path) -> dict:
             "is_ep": is_ep,
         })
 
-    info = {
+    return {
         "path": str(target_path),
+        "arch": arch,
+        "pointer_size": pointer_size,
         "size": len(raw),
         "sha256": sha256_bytes(raw),
         "image_base": img_base,
@@ -264,5 +280,3 @@ def inspect_pe64(target_path: Path) -> dict:
         "size_of_image": pe.OPTIONAL_HEADER.SizeOfImage,
         "sections": secs_info,
     }
-    pe.close()
-    return info
