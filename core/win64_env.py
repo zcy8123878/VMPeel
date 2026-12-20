@@ -1,6 +1,6 @@
-import array
 import ctypes
 import struct
+from bisect import bisect_right
 from pathlib import Path
 
 import pefile
@@ -376,24 +376,29 @@ class Win64Env:
         if not blocks:
             return {}
 
-        def find_block(ptr: int):
-            for b, sz in blocks:
-                if b <= ptr < b + sz:
-                    return b, sz
-            return None
+        bases = [b for b, _ in blocks]
+
+        def references(data: bytes, start: int = 0):
+            # Packed fields can start at any byte. Search for the shared high
+            # bytes first, then verify the full pointer against a live allocation.
+            low_bytes = ((heap_lo ^ (heap_hi - 1)).bit_length() + 7) // 8
+            suffix = struct.pack("<Q", heap_lo)[low_bytes:]
+            pos = start + low_bytes
+            while (pos := data.find(suffix, pos)) != -1:
+                off = pos - low_bytes
+                pos += 1
+                val = struct.unpack_from("<Q", data, off)[0]
+                idx = bisect_right(bases, val) - 1
+                if idx >= 0:
+                    b, sz = blocks[idx]
+                    if val < b + sz:
+                        yield off, val, b, sz
 
         refs = []
         referenced_bases = {}
-        n_qwords = (len(dump_bytes) - 0x1000) // 8
-        qarr = array.array("Q")
-        qarr.frombytes(dump_bytes[0x1000:0x1000 + n_qwords * 8])
-        for idx, val in enumerate(qarr):
-            if heap_lo <= val < heap_hi:
-                hit = find_block(val)
-                if hit:
-                    b, sz = hit
-                    refs.append({"image_rva": 0x1000 + idx * 8, "target_va": val, "block_va": b, "offset_in_block": val - b})
-                    referenced_bases[b] = sz
+        for off, val, b, sz in references(dump_bytes, 0x1000):
+            refs.append({"image_rva": off, "target_va": val, "block_va": b, "offset_in_block": val - b})
+            referenced_bases[b] = sz
 
         if not referenced_bases:
             return {}
@@ -410,20 +415,15 @@ class Win64Env:
             except Exception:
                 continue
             captured[b] = raw
-            for qoff in range(0, len(raw) - 7, 8):
-                qval = struct.unpack_from("<Q", raw, qoff)[0]
-                if heap_lo <= qval < heap_hi:
-                    hit = find_block(qval)
-                    if hit:
-                        cb, csz = hit
-                        child_refs.append({
-                            "parent_va": b,
-                            "offset_in_parent": qoff,
-                            "child_va": cb,
-                            "offset_in_child": qval - cb,
-                        })
-                        if cb not in captured and len(captured) < 32:
-                            queue.append((cb, csz))
+            for qoff, qval, cb, csz in references(raw):
+                child_refs.append({
+                    "parent_va": b,
+                    "offset_in_parent": qoff,
+                    "child_va": cb,
+                    "offset_in_child": qval - cb,
+                })
+                if cb not in captured and len(captured) < 32:
+                    queue.append((cb, csz))
 
         return {
             "blocks": {hex(b): raw.hex() for b, raw in captured.items()},

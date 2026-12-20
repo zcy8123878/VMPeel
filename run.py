@@ -37,6 +37,8 @@ def main():
     ap.add_argument("--max-chunks", type=int, default=1000)
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--no-iat-patch", action="store_true", help="keep original VMP import stubs in .text (useful for running CRC-protected virtualized binaries)")
+    ap.add_argument("--iat-layout", choices=("stable", "original"), default="stable",
+                    help="startup imports: use fresh slots (default) or infer original slots for static analysis")
     ap.add_argument("--keep-packer", action="store_true", help="retain the packer entrypoint section in rebuilt PE")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
@@ -60,6 +62,7 @@ def main():
         engine=args.engine,
         native_timeout=args.timeout,
         quiet=args.quiet,
+        iat_layout=args.iat_layout,
     )
     if args.quiet:
         print(json.dumps({"status": res["status"]}))

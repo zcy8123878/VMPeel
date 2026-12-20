@@ -41,6 +41,23 @@ def _looks_like_vm_enter_stub(dump: bytearray, target_rva: int) -> bool:
     return False
 
 
+def _startup_imports(summary, vm_sections):
+    secondary = summary.get("secondary_entry")
+    if not secondary or summary.get("oep"):
+        return []
+    slots = {}
+    for event in summary.get("import_resolutions", []):
+        if (event["api_count"] > secondary["api_count"]
+                or int(event["section_rva"], 16) not in vm_sections):
+            continue
+        rva = int(event["storage_rva"], 16)
+        sym = (event["dll"], event["name"])
+        if slots.setdefault(rva, sym) != sym:
+            # A reused scratch location is not a table entry.
+            slots[rva] = None
+    return list(dict.fromkeys(f"{sym[0]}!{sym[1]}" for sym in slots.values() if sym))
+
+
 def analyze_iat(pe_path: Path, dump_bytes: bytes, summary: dict) -> dict:
     pe = pefile.PE(data=pe_path.read_bytes(), fast_load=True)
     img_base = int(summary["runtime_image_base"], 16) if summary.get("runtime_image_base") else pe.OPTIONAL_HEADER.ImageBase
@@ -480,8 +497,13 @@ def analyze_iat(pe_path: Path, dump_bytes: bytes, summary: dict) -> dict:
 
     pe.close()
     has_vm = bool(vm_entries) or bool(vm_sections)
+    secondary = summary.get("secondary_entry")
+    retain_startup = bool(secondary and not summary.get("oep")
+                          and int(secondary["section_rva"], 16) in vm_section_vas)
     return {
-        "oep_rva": hex(oep_rva),
+        "oep_rva": None if retain_startup else hex(oep_rva),
+        "retain_startup": retain_startup,
+        "startup_imports": _startup_imports(summary, vm_section_vas) if retain_startup else [],
         "oep_reached_directly": bool(summary.get("oep")),
         "runtime_image_base": hex(img_base),
         "code_sec": summary["code_sec"],

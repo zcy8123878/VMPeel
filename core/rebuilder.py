@@ -13,7 +13,7 @@ from .native_unpacker import trace_unpack_native
 from .pe_utils import GPR_LIST, align_up, inspect_pe64, normalize_dll_name, sha256_bytes
 
 
-def build_idata_blob(idata_rva: int, apis_sorted: list[str]):
+def build_idata_blob(idata_rva: int, apis_sorted: list[str], *, loader_descriptors=b"", first_thunk=None):
     by_dll: dict[str, list[str]] = {}
     for sym in apis_sorted:
         dll, fn = sym.split("!", 1)
@@ -22,11 +22,11 @@ def build_idata_blob(idata_rva: int, apis_sorted: list[str]):
     dlls = list(by_dll.keys())
     total_slots = sum(len(by_dll[d]) + 1 for d in dlls)
     iat_size = total_slots * 8
-    desc_size = (len(dlls) + 1) * 20
+    desc_size = len(loader_descriptors) + (len(dlls) + 1) * 20
     ilt_size = iat_size
 
     iat_off = 0
-    desc_off = align_up(iat_off + iat_size, 16)
+    desc_off = align_up(iat_size, 16) if first_thunk is None else 0
     ilt_off = align_up(desc_off + desc_size, 16)
     str_off = align_up(ilt_off + ilt_size, 16)
 
@@ -50,25 +50,30 @@ def build_idata_blob(idata_rva: int, apis_sorted: list[str]):
 
     total_len = str_off + len(str_buf)
     blob = bytearray(total_len)
+    blob[desc_off:desc_off + len(loader_descriptors)] = loader_descriptors
     blob[str_off:total_len] = str_buf
 
+    # With an external IAT the caller copies the ILT into the original slots.
+    iat_rva = idata_rva if first_thunk is None else first_thunk
     api_to_iat_rva = {}
     cur_slot = 0
     for idx, d in enumerate(dlls):
         d_iat_off = iat_off + cur_slot * 8
         d_ilt_off = ilt_off + cur_slot * 8
-        struct.pack_into("<IIIII", blob, desc_off + idx * 20, idata_rva + d_ilt_off, 0, 0, dll_name_rvas[d], idata_rva + d_iat_off)
+        struct.pack_into("<IIIII", blob, desc_off + len(loader_descriptors) + idx * 20,
+                         idata_rva + d_ilt_off, 0, 0, dll_name_rvas[d], iat_rva + d_iat_off)
         for k, fn in enumerate(by_dll[d]):
             norm_sym = f"{d}!{fn}"
             thunk_val = hint_rvas[norm_sym]
-            struct.pack_into("<Q", blob, d_iat_off + k * 8, thunk_val)
+            if first_thunk is None:
+                struct.pack_into("<Q", blob, d_iat_off + k * 8, thunk_val)
             struct.pack_into("<Q", blob, d_ilt_off + k * 8, thunk_val)
-            slot_rva = idata_rva + d_iat_off + k * 8
+            slot_rva = iat_rva + d_iat_off + k * 8
             api_to_iat_rva[norm_sym] = slot_rva
             api_to_iat_rva[norm_sym.lower()] = slot_rva
         cur_slot += len(by_dll[d]) + 1
 
-    return bytes(blob), api_to_iat_rva, idata_rva + desc_off, desc_size, idata_rva + iat_off, iat_size
+    return bytes(blob), api_to_iat_rva, idata_rva + desc_off, desc_size, iat_rva, iat_size
 
 
 def _relocate_rsrc_data(rsrc_bytes: bytearray, old_rva: int, new_rva: int) -> None:
@@ -153,6 +158,205 @@ def _build_vmpctx_section(heap_ctx: dict, vmpctx_va: int, img_base: int, dump: b
     return bytes(blob), len(live_refs)
 
 
+def _loader_descriptors(pe, imports):
+    # Windows makes the directory's IAT range writable. Other thunk arrays
+    # must already be writable before moving the range to the read-only mirror.
+    for entry in imports:
+        owner = pe.get_section_by_rva(entry.struct.FirstThunk)
+        if owner is None or not owner.IMAGE_SCN_MEM_WRITE:
+            return None
+    size = (len(imports) + 1) * 20
+    desc = pe.get_data(pe.OPTIONAL_HEADER.DATA_DIRECTORY[1].VirtualAddress, size)
+    if len(desc) != size or any(desc[-20:]):
+        return None
+    return desc[:-20]
+
+
+def _matches_thunk_layout(dump, rdata, symbols):
+    # MSVC places import groups at the beginning of .rdata. Under import
+    # protection the payload is opaque, but each DLL still has a null terminator.
+    groups = {}
+    for sym in symbols:
+        dll = sym.split("!", 1)[0]
+        groups[dll] = groups.get(dll, 0) + 1
+    size = (len(symbols) + len(groups)) * 8
+    if len(symbols) < 2 or size > rdata.Misc_VirtualSize or rdata.VirtualAddress + size > len(dump):
+        return False
+    off = rdata.VirtualAddress
+    for count in groups.values():
+        for _ in range(count):
+            value = struct.unpack_from("<Q", dump, off)[0]
+            if value < 1 << 48 or value >> 48 == 0xffff:
+                return False
+            off += 8
+        if dump[off:off + 8] != bytes(8):
+            return False
+        off += 8
+    return True
+
+
+def _restore_startup_imports(pe, dump, symbols, layout):
+    opt = pe.OPTIONAL_HEADER
+    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+    imports = getattr(pe, "DIRECTORY_ENTRY_IMPORT", [])
+    rdata = next((s for s in pe.sections if s.Name.rstrip(b"\0") == b".rdata" and not s.SizeOfRawData), None)
+    if not imports:
+        return {}, b""
+    visible = {(d.dll.decode("latin-1").lower(), i.name.decode("latin-1"))
+               for d in imports for i in d.imports if i.name}
+    if all(tuple(sym.split("!", 1)) in visible for sym in symbols):
+        return {}, b""
+    descriptors = _loader_descriptors(pe, imports)
+    if descriptors is None:
+        return {}, b""
+    # Keep the observed order within each DLL. The lookup order of DLLs can
+    # differ from the linker's order, particularly for single-function DLLs.
+    symbols = sorted(symbols, key=lambda sym: sym.split("!", 1)[0].lower())
+    first = None
+    if layout == "original":
+        if rdata is None or not _matches_thunk_layout(dump, rdata, symbols):
+            raise ValueError("cannot identify the original IAT layout in .rdata")
+        first = rdata.VirtualAddress
+    # The application loader rewrites entire pages, including .rdata padding.
+    # Place the durable IAT and all descriptors beyond the original image.
+    base = align_up(opt.SizeOfImage, opt.SectionAlignment)
+    blob, slots, imp, imp_size, iat, iat_size = build_idata_blob(
+        base, symbols, loader_descriptors=descriptors, first_thunk=first)
+    if first is not None:
+        ilt = align_up(imp_size, 16)
+        dump[first:first + iat_size] = blob[ilt:ilt + iat_size]
+    opt.DATA_DIRECTORY[1].VirtualAddress, opt.DATA_DIRECTORY[1].Size = imp, imp_size
+    opt.DATA_DIRECTORY[12].VirtualAddress, opt.DATA_DIRECTORY[12].Size = iat, iat_size
+    return {sym: slots[sym.lower()] for sym in symbols}, blob
+
+
+def _append_import_section(pe, image, blob):
+    opt = pe.OPTIONAL_HEADER
+    header = max(s.get_file_offset() + 40 for s in pe.sections)
+    if header + 40 > opt.SizeOfHeaders or any(image[header:header + 40]):
+        raise ValueError("no free section header for the recovered IAT")
+    rva = align_up(opt.SizeOfImage, opt.SectionAlignment)
+    raw = align_up(len(image), opt.FileAlignment)
+    size = align_up(len(blob), opt.FileAlignment)
+    struct.pack_into("<8sIIIIIIHHI", image, header, b".idata", len(blob), rva,
+                     size, raw, 0, 0, 0, 0, 0x40000040)
+    struct.pack_into("<H", image, pe.FILE_HEADER.get_field_absolute_offset("NumberOfSections"),
+                     len(pe.sections) + 1)
+    struct.pack_into("<I", image, opt.get_field_absolute_offset("SizeOfImage"),
+                     align_up(rva + len(blob), opt.SectionAlignment))
+    struct.pack_into("<I", image, opt.get_field_absolute_offset("SizeOfInitializedData"),
+                     opt.SizeOfInitializedData + size)
+    image.extend(bytes(raw - len(image)))
+    image.extend(blob.ljust(size, b"\0"))
+
+
+def _restore_import_mirror(pe, dump, patch_iat):
+    """Recognize complete, contiguous DLL thunk arrays at the start of .rdata."""
+    opt = pe.OPTIONAL_HEADER
+    imp = opt.DATA_DIRECTORY[1]
+    if not imp.VirtualAddress:
+        return 0
+    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+    imports = getattr(pe, "DIRECTORY_ENTRY_IMPORT", [])
+    rdata = next((s for s in pe.sections if s.Name.rstrip(b"\0") == b".rdata" and not s.SizeOfRawData), None)
+    if not imports or rdata is None:
+        return 0
+
+    # A mirror can use a different DLL order. Match the entire resolved array,
+    # including its terminator, never a single address found by scanning code.
+    start = rdata.VirtualAddress
+    cursor = start
+    matches = []
+    remaining = list(imports)
+    while remaining:
+        candidates = []
+        for entry in remaining:
+            src = entry.struct.FirstThunk
+            size = 8 * (len(entry.imports) + 1)
+            if not entry.imports or cursor + size > start + rdata.Misc_VirtualSize:
+                continue
+            values = dump[src:src + size]
+            if (len(values) == size and values[-8:] == bytes(8)
+                    and all(struct.unpack_from("<Q", values, off)[0] > 0xffffffff for off in range(0, size - 8, 8))
+                    and dump[cursor:cursor + size] == values):
+                candidates.append((entry, size))
+        if len(candidates) != 1:
+            break
+        entry, size = candidates[0]
+        remaining.remove(entry)
+        matches.append((entry, cursor, size))
+        cursor += size
+
+    count = sum(len(entry.imports) for entry, _, _ in matches)
+    if count < 2:
+        return 0
+    # Never persist addresses from the emulator. The retained loader also
+    # initializes this mirror when there is no space for extra descriptors.
+    dump[start:cursor] = bytes(cursor - start)
+    desc_rva = align_up(start + rdata.Misc_VirtualSize, 8)
+    desc_size = (len(imports) + len(matches) + 1) * 20
+    if not patch_iat or desc_rva + desc_size > align_up(start + rdata.Misc_VirtualSize, opt.SectionAlignment):
+        return 0
+    descriptors = _loader_descriptors(pe, imports)
+    if descriptors is None:
+        return 0
+    desc = bytearray(descriptors)
+    mirror = bytearray()
+    for entry, dest, size in matches:
+        ilt = entry.struct.OriginalFirstThunk
+        if not ilt:
+            return 0
+        thunks = pe.get_data(ilt, size)
+        if len(thunks) != size or any(thunks[-8:]):
+            return 0
+        mirror.extend(thunks)
+        desc.extend(struct.pack("<IIIII", ilt, 0, 0, entry.struct.Name, dest))
+    desc.extend(bytes(20))
+    dump[start:cursor] = mirror
+    dump[desc_rva:desc_rva + desc_size] = desc
+    rdata.Misc_VirtualSize = desc_rva + desc_size - start
+    imp.VirtualAddress, imp.Size = desc_rva, desc_size
+    opt.DATA_DIRECTORY[12].VirtualAddress, opt.DATA_DIRECTORY[12].Size = start, cursor - start
+    return count
+
+
+def _retain_startup(pe, original_len, dump, summary, patch_iat, symbols, layout):
+    """Materialize previously empty sections without inventing a standalone OEP."""
+    opt = pe.OPTIONAL_HEADER
+    for ref in (summary.get("heap_ctx") or {}).get("image_refs", []):
+        off = ref["image_rva"]
+        if 0 <= off <= len(dump) - 8 and struct.unpack_from("<Q", dump, off)[0] == ref["target_va"]:
+            # The original startup code owns allocation and initialization.
+            struct.pack_into("<Q", dump, off, 0)
+    restored, idata = _restore_startup_imports(pe, dump, symbols, layout) if patch_iat and symbols else ({}, b"")
+    mirrored = 0 if restored else _restore_import_mirror(pe, dump, patch_iat)
+    extra = bytearray()
+    materialized = []
+    for s in pe.sections:
+        if s.SizeOfRawData or not s.Misc_VirtualSize:
+            continue
+        data = dump[s.VirtualAddress:s.VirtualAddress + s.Misc_VirtualSize]
+        if not any(data):
+            continue
+        raw_ptr = align_up(original_len + len(extra), opt.FileAlignment)
+        extra.extend(bytes(raw_ptr - original_len - len(extra)))
+        s.PointerToRawData = raw_ptr
+        s.SizeOfRawData = align_up(len(data), opt.FileAlignment)
+        extra.extend(data.ljust(s.SizeOfRawData, b"\0"))
+        materialized.append(hex(s.VirtualAddress))
+    if not materialized:
+        raise ValueError("no restored sections available for the retained startup path")
+    # The original signature cannot cover the new section data.
+    opt.DATA_DIRECTORY[4].VirtualAddress = opt.DATA_DIRECTORY[4].Size = 0
+    opt.SizeOfCode = sum(s.SizeOfRawData for s in pe.sections if s.IMAGE_SCN_CNT_CODE)
+    opt.SizeOfInitializedData = sum(s.SizeOfRawData for s in pe.sections
+                                    if s.IMAGE_SCN_CNT_INITIALIZED_DATA and not s.IMAGE_SCN_CNT_CODE)
+    image = bytearray(pe.write()) + extra
+    if idata:
+        _append_import_section(pe, image, idata)
+    return image, materialized, mirrored, restored
+
+
 def rebuild_unpacked_pe(
     pe_path: Path,
     dump_bytes: bytes,
@@ -161,13 +365,15 @@ def rebuild_unpacked_pe(
     summary: dict | None = None,
     patch_iat: bool = True,
     keep_packer: bool = False,
+    iat_layout: str = "stable",
 ) -> dict:
+    if iat_layout not in ("stable", "original"):
+        raise ValueError("unknown IAT layout")
     raw_orig = pe_path.read_bytes()
     pe = pefile.PE(data=raw_orig, fast_load=True)
     opt = pe.OPTIONAL_HEADER
     sec_align, file_align = opt.SectionAlignment, opt.FileAlignment
     img_base = int(iat_res["runtime_image_base"], 16) if iat_res.get("runtime_image_base") else opt.ImageBase
-    oep_rva = int(iat_res["oep_rva"], 16)
 
     dump = bytearray(dump_bytes)
     img_size_orig = align_up(opt.SizeOfImage, sec_align)
@@ -178,8 +384,22 @@ def rebuild_unpacked_pe(
     iat_sites = [s for s in iat_res["iat_sites"] if "api" in s and s["api"]]
     has_vm = bool(iat_res.get("has_virtualized_code")) or iat_res.get("unresolved_count", 0) > 0
     vm_sec_vas = {int(v, 16) for v in (iat_res.get("vm_section_vas") or [])}
-    write_hits = (summary or {}).get("write_hits") or {}
+    if iat_res.get("retain_startup"):
+        if not summary or not summary.get("secondary_entry"):
+            raise ValueError("retained startup requires the matching emulator snapshot")
+        with pe:
+            full_out, materialized, mirrored, restored = _retain_startup(
+                pe, len(raw_orig), dump, summary, patch_iat, iat_res.get("startup_imports", []), iat_layout)
+        return _save_rebuild(full_out, out_exe, {
+            "mode": "retained_startup", "oep_rva": None,
+            "materialized_sections": materialized, "mirrored_imports": mirrored,
+            "restored_imports": restored,
+            "iat_layout": iat_layout if restored else None,
+            "patched_iat_sites": 0, "skipped_iat_sites": len(iat_sites),
+            "vmpctx_rva": None, "vmpctx_refs": 0, "trampolines_used": 0,
+        })
 
+    oep_rva = int(iat_res["oep_rva"], 16)
     stub_targets = set()
     for st in iat_sites:
         brva = int(st["branch_rva"], 16)
@@ -320,11 +540,17 @@ def rebuild_unpacked_pe(
     else:
         orig_imp = opt.DATA_DIRECTORY[1]
         orig_iat = opt.DATA_DIRECTORY[12]
-        max_k = max(align_up(s["va"] + s["vsize"], sec_align) for s in kept_secs)
-        if orig_imp.VirtualAddress and orig_imp.VirtualAddress < max_k:
+        def retained(directory):
+            start, size = directory.VirtualAddress, directory.Size
+            return start and size and any(
+                "custom_data" not in s and s["va"] <= start and start + size <= s["va"] + s["vsize"]
+                for s in kept_secs
+            )
+
+        if retained(orig_imp):
             imp_rva, imp_sz = orig_imp.VirtualAddress, orig_imp.Size
-        if orig_iat.VirtualAddress and orig_iat.VirtualAddress < max_k:
-            iat_rva, iat_sz = orig_iat.VirtualAddress, orig_iat.Size
+            if retained(orig_iat):
+                iat_rva, iat_sz = orig_iat.VirtualAddress, orig_iat.Size
 
     code_sec_rec = next(s for s in kept_secs if s["is_code"])
     code_aligned_end = align_up(code_sec_rec["va"] + code_sec_rec["vsize"], sec_align)
@@ -474,37 +700,50 @@ def rebuild_unpacked_pe(
 
     struct.pack_into("<I", hdr, opt_off + 64, 0)
     full_out = bytearray(hdr) + sec_blobs
-    chk_pe = pefile.PE(data=bytes(full_out), fast_load=True)
-    csum = chk_pe.generate_checksum()
-    chk_pe.close()
-    struct.pack_into("<I", full_out, opt_off + 64, csum)
-
-    out_exe.parent.mkdir(parents=True, exist_ok=True)
-    out_exe.write_bytes(bytes(full_out))
     pe.close()
-
-    ver_pe = pefile.PE(data=bytes(full_out), fast_load=True)
-    ver_pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
-    ver_csum_ok = (ver_pe.OPTIONAL_HEADER.CheckSum == ver_pe.generate_checksum())
-    ver_imps = len(getattr(ver_pe, "DIRECTORY_ENTRY_IMPORT", []))
-    ver_pe.close()
-
-    return {
-        "out_exe": str(out_exe),
-        "out_sha256": sha256_bytes(bytes(full_out)),
-        "out_size": len(full_out),
+    return _save_rebuild(full_out, out_exe, {
         "mode": "virtualized" if has_vm else "pure",
         "oep_rva": hex(oep_rva),
-        "kept_sections": [(s["name"], hex(s["va"]), hex(s["vsize"])) for s in kept_secs],
         "vmpctx_rva": hex(vmpctx_rva) if vmpctx_rva else None,
         "vmpctx_refs": vmpctx_refs,
         "patched_iat_sites": patched_count,
         "skipped_iat_sites": skipped_iat,
         "trampolines_used": trampolines_used,
-        "unique_imports": len(unique_apis),
-        "dll_count": ver_imps,
-        "checksum": hex(csum),
-        "checksum_valid": ver_csum_ok,
+    })
+
+
+def _save_rebuild(full_out, out_exe, result):
+    with pefile.PE(data=bytes(full_out), fast_load=True) as chk_pe:
+        csum = chk_pe.generate_checksum()
+        struct.pack_into("<I", full_out, chk_pe.OPTIONAL_HEADER.get_field_absolute_offset("CheckSum"), csum)
+    raw = bytes(full_out)
+    with pefile.PE(data=raw, fast_load=True) as ver_pe:
+        ver_pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+        imports = getattr(ver_pe, "DIRECTORY_ENTRY_IMPORT", [])
+        if ver_pe.OPTIONAL_HEADER.DATA_DIRECTORY[12].VirtualAddress and not imports:
+            raise ValueError("IAT has no readable import descriptors")
+        if result.get("restored_imports"):
+            base = ver_pe.OPTIONAL_HEADER.ImageBase
+            parsed = {i.address - base: d.dll.lower().decode("latin-1") + "!" + i.name.decode("latin-1")
+                      for d in imports for i in d.imports if i.name}
+            for symbol, rva in result["restored_imports"].items():
+                if parsed.get(rva) != symbol:
+                    raise ValueError(f"unverified import {symbol} at RVA {rva:#x}")
+            restored_rvas = set(result["restored_imports"].values())
+            existing = {name for rva, name in parsed.items() if rva not in restored_rvas}
+            result["new_imports"] = sorted(set(result["restored_imports"]) - existing)
+        symbols = {(d.dll.lower(), i.name, i.ordinal) for d in imports for i in d.imports}
+        sections = [(s.Name.rstrip(b"\0").decode("latin-1"), hex(s.VirtualAddress), hex(s.Misc_VirtualSize))
+                    for s in ver_pe.sections]
+        checksum_valid = ver_pe.verify_checksum()
+        entry_rva = ver_pe.OPTIONAL_HEADER.AddressOfEntryPoint
+    out_exe.parent.mkdir(parents=True, exist_ok=True)
+    out_exe.write_bytes(raw)
+    return {
+        **result, "out_exe": str(out_exe), "out_sha256": sha256_bytes(raw), "out_size": len(raw),
+        "entry_rva": hex(entry_rva), "kept_sections": sections,
+        "unique_imports": len(symbols), "dll_count": len({d.dll.lower() for d in imports}),
+        "checksum": hex(csum), "checksum_valid": checksum_valid,
     }
 
 
@@ -520,6 +759,7 @@ def run_unpack(
     engine: str = "auto",
     native_timeout: float = 12.0,
     quiet: bool = False,
+    iat_layout: str = "stable",
 ) -> dict:
     in_pe = in_pe.resolve()
     out_exe = out_exe.resolve()
@@ -558,7 +798,9 @@ def run_unpack(
         if not quiet:
             eng = summary.get("engine", "emu")
             oep = summary["oep"]
-            oep_s = f"{oep['oep_va']} rsp={oep['rsp']}" if oep else f"none err={summary['emu_err']}"
+            oep_s = f"{oep['oep_va']} rsp={oep['rsp']}" if oep else "none"
+            if not oep and summary.get("emu_err"):
+                oep_s += f" err={summary['emu_err']}"
             extra_s = f"dlls={len(summary.get('dll_bases', {}))}" if eng == "native" else f"apis={summary['api_count']}"
             print(f"[+] unpack  [{eng}] base={summary.get('runtime_image_base', hex(recon['image_base']))} oep={oep_s} {extra_s}")
 
@@ -572,7 +814,7 @@ def run_unpack(
             vm_s = f" vm_entries={iat_res['vm_entries_count']} vm_secs={iat_res['vm_sections']}" if iat_res.get("has_virtualized_code") else ""
             print(f"[+] iat     code={iat_res['code_range'][0]}..{iat_res['code_range'][1]} sites={iat_res['iat_sites_count']}{vm_s} unresolved={iat_res['unresolved_count']} mode={mode_s}")
 
-        if not iat_res["oep_reached_directly"] and code_unpacked < 256 and not force:
+        if not iat_res["oep_reached_directly"] and not iat_res["retain_startup"] and code_unpacked < 256 and not force:
             dump_out = out_exe.with_name(f"{out_exe.stem}_dump.bin")
             diag_out = out_exe.with_name(f"{out_exe.stem}_diag.json")
             out_exe.parent.mkdir(parents=True, exist_ok=True)
@@ -583,18 +825,31 @@ def run_unpack(
             return {"status": "failed_unpack", "dump_out": str(dump_out), "diag_out": str(diag_out), "iat": iat_res}
 
         if not iat_res["oep_reached_directly"] and not quiet:
-            print(f"[!] warning: OEP not hit directly ({summary['emu_err'] or 'early stop'}), rebuilding with unpacked {summary['code_sec']} ({code_unpacked} B) and inferred OEP={iat_res['oep_rva']}")
+            if iat_res["retain_startup"]:
+                print("[!] No standalone OEP observed. Keeping the original loader and entry point.")
+            else:
+                print(f"[!] warning: OEP not hit directly ({summary['emu_err'] or 'early stop'}), rebuilding with unpacked {summary['code_sec']} ({code_unpacked} B) and inferred OEP={iat_res['oep_rva']}")
 
         rb = rebuild_unpacked_pe(
             in_pe, dump_bytes, iat_res, out_exe,
             summary=summary,
             patch_iat=patch_iat,
             keep_packer=keep_packer,
+            iat_layout=iat_layout,
         )
+        if keep_workdir:
+            (wd / "rebuild.json").write_text(json.dumps(rb, indent=2), encoding="utf-8")
         if not quiet:
             ctx_s = f" vmpctx={rb['vmpctx_rva']}({rb['vmpctx_refs']} refs)" if rb.get("vmpctx_rva") else ""
-            print(f"[+] rebuild mode={rb['mode']} size={rb['out_size']} oep={rb['oep_rva']} iat={rb['patched_iat_sites']}({rb['unique_imports']} apis/{rb['dll_count']} dlls){ctx_s} csum={rb['checksum']} valid={rb['checksum_valid']} -> {out_exe}")
-        return {"status": "unpacked", "recon": recon, "trace": summary["oep"], "iat": iat_res, "rebuild": rb}
+            if rb["mode"] == "retained_startup":
+                ctx_s = f" restored_sections={len(rb['materialized_sections'])} mirrored_imports={rb['mirrored_imports']}"
+                if rb["restored_imports"]:
+                    ctx_s += f" restored_slots={len(rb['restored_imports'])} new_imports={len(rb['new_imports'])} layout={iat_layout}"
+                    if iat_layout == "original":
+                        print("[!] Original IAT layout is inferred for static analysis. Startup may overwrite these slots.")
+            print(f"[+] rebuild mode={rb['mode']} size={rb['out_size']} entry={rb['entry_rva']} patched_sites={rb['patched_iat_sites']} ({rb['unique_imports']} apis/{rb['dll_count']} dlls){ctx_s} csum={rb['checksum']} checksum_valid={rb['checksum_valid']} -> {out_exe}")
+        status = "retained_startup" if iat_res["retain_startup"] else "unpacked"
+        return {"status": status, "recon": recon, "trace": summary["oep"], "iat": iat_res, "rebuild": rb}
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
